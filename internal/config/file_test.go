@@ -203,3 +203,176 @@ postgres:
 		t.Fatalf("expected minimum-size error, got %v", err)
 	}
 }
+
+func TestLoad_microvmPool(t *testing.T) {
+	cfgPath := writeTempFile(t, "bonsai.yaml", `
+name: smoke
+env: dev
+provider: aws
+admin_cidr: 1.2.3.4/32
+microvm:
+  enabled: true
+  nodes: 2
+  server_type: c8i.large
+`)
+	cc, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cc.MicroVMMode() || cc.MicroVMNodes != 2 || cc.MicroVMServerType != "c8i.large" {
+		t.Fatalf("bad microvm parse: %+v", cc)
+	}
+}
+
+func TestLoad_microvmAbsentDisabled(t *testing.T) {
+	cfgPath := writeTempFile(t, "bonsai.yaml", `
+name: smoke
+env: dev
+provider: aws
+admin_cidr: 1.2.3.4/32
+`)
+	cc, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cc.MicroVMMode() || cc.MicroVMNodes != 0 {
+		t.Fatalf("expected microvm disabled, got %+v", cc)
+	}
+}
+
+func TestLoad_rejectsMicrovmEnabledZeroNodes(t *testing.T) {
+	cfgPath := writeTempFile(t, "bonsai.yaml", `
+name: smoke
+env: dev
+provider: aws
+admin_cidr: 1.2.3.4/32
+microvm:
+  enabled: true
+  server_type: c8i.large
+`)
+	_, err := Load(cfgPath)
+	if err == nil || !strings.Contains(err.Error(), "nodes") {
+		t.Fatalf("expected nodes error, got %v", err)
+	}
+}
+
+func TestLoad_rejectsMicrovmOnHetzner(t *testing.T) {
+	cfgPath := writeTempFile(t, "bonsai.yaml", `
+name: smoke
+env: dev
+provider: hetzner
+admin_cidr: 1.2.3.4/32
+microvm:
+  enabled: true
+  nodes: 2
+`)
+	_, err := Load(cfgPath)
+	if err == nil || !strings.Contains(err.Error(), "hetzner") {
+		t.Fatalf("expected hetzner-unsupported error, got %v", err)
+	}
+}
+
+func TestLoad_rejectsMicrovmGravitonServerType(t *testing.T) {
+	cfgPath := writeTempFile(t, "bonsai.yaml", `
+name: smoke
+env: dev
+provider: aws
+admin_cidr: 1.2.3.4/32
+microvm:
+  enabled: true
+  nodes: 1
+  server_type: t4g.large
+`)
+	_, err := Load(cfgPath)
+	if err == nil || !strings.Contains(err.Error(), "c8i, m8i, or r8i") {
+		t.Fatalf("expected family error, got %v", err)
+	}
+}
+
+func TestLoad_rejectsMicrovmSubLargeServerType(t *testing.T) {
+	cfgPath := writeTempFile(t, "bonsai.yaml", `
+name: smoke
+env: dev
+provider: aws
+admin_cidr: 1.2.3.4/32
+microvm:
+  enabled: true
+  nodes: 1
+  server_type: c8i.medium
+`)
+	_, err := Load(cfgPath)
+	if err == nil || !strings.Contains(err.Error(), ".large") {
+		t.Fatalf("expected .large floor error, got %v", err)
+	}
+}
+
+func TestLoad_rejectsMicrovmMissingServerTypeOnAws(t *testing.T) {
+	cfgPath := writeTempFile(t, "bonsai.yaml", `
+name: smoke
+env: dev
+provider: aws
+admin_cidr: 1.2.3.4/32
+microvm:
+  enabled: true
+  nodes: 1
+`)
+	_, err := Load(cfgPath)
+	if err == nil || !strings.Contains(err.Error(), "server_type") {
+		t.Fatalf("expected server_type-required error, got %v", err)
+	}
+}
+
+func TestLoad_acceptsMicrovmValidAws(t *testing.T) {
+	for _, sku := range []string{"c8i.large", "m8i.xlarge", "r8i.2xlarge"} {
+		cfgPath := writeTempFile(t, "bonsai.yaml", `
+name: smoke
+env: dev
+provider: aws
+admin_cidr: 1.2.3.4/32
+microvm:
+  enabled: true
+  nodes: 1
+  server_type: `+sku+`
+`)
+		if _, err := Load(cfgPath); err != nil {
+			t.Fatalf("sku %s: Load: %v", sku, err)
+		}
+	}
+}
+
+func TestLoad_acceptsLibvirtMicrovmNoServerType(t *testing.T) {
+	cfgPath := writeTempFile(t, "bonsai.yaml", `
+name: smoke
+env: dev
+provider: libvirt
+admin_cidr: 1.2.3.4/32
+microvm:
+  enabled: true
+  nodes: 1
+`)
+	cc, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cc.MicroVMMode() {
+		t.Fatalf("expected microvm mode on libvirt, got %+v", cc)
+	}
+}
+
+func TestLoad_rejectsUnknownMicrovmField(t *testing.T) {
+	cfgPath := writeTempFile(t, "bonsai.yaml", `
+name: smoke
+env: dev
+provider: aws
+admin_cidr: 1.2.3.4/32
+microvm:
+  enabled: true
+  nodes: 1
+  server_type: c8i.large
+  mystery: oops
+`)
+	_, err := Load(cfgPath)
+	if err == nil || !strings.Contains(err.Error(), "mystery") {
+		t.Fatalf("expected unknown-field error, got %v", err)
+	}
+}

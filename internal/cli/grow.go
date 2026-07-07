@@ -51,6 +51,9 @@ func newGrowCommand() *cobra.Command {
 	cmd.Flags().StringVar(&cfg.TailnetKeySSMPath, "tailnet-key-ssm", "", "AWS only: SSM path holding an OAuth client secret (tskey-client-...) or reusable pre-auth key (tskey-auth-...)")
 	cmd.Flags().StringVar(&cfg.TailnetKeyFile, "tailnet-key-file", "", "Hetzner only: local filesystem path to a file holding the tailnet credential")
 	cmd.Flags().StringVar(&cfg.TailnetTag, "tailnet-tag", "tag:bonsai", "device tag nodes advertise (must be defined in your tailnet ACL)")
+	cmd.Flags().BoolVar(&cfg.MicroVMEnabled, "microvm", false, "provision a Firecracker microVM worker pool (workloads opt in via runtimeClassName: kata-fc)")
+	cmd.Flags().IntVar(&cfg.MicroVMNodes, "microvm-nodes", 0, "microVM-capable node count")
+	cmd.Flags().StringVar(&cfg.MicroVMServerType, "microvm-server-type", "", "AWS x86 nested-virt SKU (c8i/m8i/r8i, .large+); ignored on libvirt")
 	return cmd
 }
 
@@ -119,6 +122,15 @@ func applyFlagOverrides(cmd *cobra.Command, fromFlags config.ClusterConfig, into
 	}
 	if cmd.Flag("tailnet-tag").Changed {
 		into.TailnetTag = fromFlags.TailnetTag
+	}
+	if cmd.Flag("microvm").Changed {
+		into.MicroVMEnabled = fromFlags.MicroVMEnabled
+	}
+	if cmd.Flag("microvm-nodes").Changed {
+		into.MicroVMNodes = fromFlags.MicroVMNodes
+	}
+	if cmd.Flag("microvm-server-type").Changed {
+		into.MicroVMServerType = fromFlags.MicroVMServerType
 	}
 }
 

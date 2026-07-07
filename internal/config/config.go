@@ -93,6 +93,23 @@ type ClusterConfig struct {
 	// true. Falls back to BONSAI_ADMIN_CIDR env var when empty so the env-var
 	// workflow keeps working alongside the config-file workflow.
 	AdminCIDR string
+
+	// MicroVM* describe an opt-in second worker pool whose nodes run workloads
+	// in Firecracker microVMs (Kata Containers, exposed as the `kata-fc`
+	// RuntimeClass). It sits alongside the normal (Alpine) worker pool: normal
+	// pods keep landing on cheap shared-kernel nodes; only pods that set
+	// `runtimeClassName: kata-fc` land on the tainted microVM nodes. The pool
+	// is x86-only and glibc-native (Ubuntu) because Kata's binaries are glibc
+	// and, on AWS, nested KVM is only exposed on x86 c8i/m8i/r8i instances.
+	MicroVMEnabled    bool
+	MicroVMNodes      int
+	MicroVMServerType string
+}
+
+// MicroVMMode returns true when the cluster should provision the Firecracker
+// microVM worker pool.
+func (c ClusterConfig) MicroVMMode() bool {
+	return c.MicroVMEnabled && c.MicroVMNodes > 0
 }
 
 // TailnetMode returns true when the cluster should join an operator-owned

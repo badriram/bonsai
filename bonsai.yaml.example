@@ -47,6 +47,22 @@ postgres:
   instances: 2
   volume_size: 10Gi
 
+# Firecracker microVM worker pool (opt-in). A second worker pool whose nodes
+# run workloads in lean Firecracker microVMs via Kata Containers — a pod opts
+# in with `runtimeClassName: kata-fc`, everything else keeps landing on the
+# normal (cheaper, shared-kernel) workers above. The pool is x86 + glibc-native
+# because Kata's binaries are glibc and AWS exposes nested KVM only on x86.
+#
+# Comment out the whole block to run without a microVM pool (default).
+microvm:
+  enabled: false
+  nodes: 2                   # microVM-capable node count (separate from `workers`)
+  # AWS: required — nested virt runs only on c8i/m8i/r8i, size .large or bigger
+  # (~$68/mo for c8i.large; Graviton is unsupported). libvirt: ignored (the node
+  # is sized locally, and the host must have nested KVM enabled). Hetzner Cloud
+  # is unsupported entirely (no nested KVM).
+  server_type: c8i.large
+
 # Tailnet-BYO mode: zero public 6443 surface; only members of your tailnet
 # can reach the API. Operator must be on the same tailnet.
 #

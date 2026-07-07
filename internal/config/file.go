@@ -52,6 +52,15 @@ type fileConfig struct {
 		AuthKeySSM   string `yaml:"auth_key_ssm"`
 		APITokenFile string `yaml:"api_token_file"`
 	} `yaml:"tailnet"`
+
+	MicroVM struct {
+		Enabled bool `yaml:"enabled"`
+		Nodes   int  `yaml:"nodes"`
+		// ServerType is the x86 nested-virt SKU on AWS (c8i/m8i/r8i, .large+).
+		// Ignored on libvirt today (node vcpu/mem come from the provider
+		// default); Hetzner is unsupported entirely.
+		ServerType string `yaml:"server_type"`
+	} `yaml:"microvm"`
 }
 
 // Load reads + validates bonsai.yaml at path. Returns a ClusterConfig ready
@@ -84,6 +93,9 @@ func Load(path string) (ClusterConfig, error) {
 		PostgresInstances:  fc.Postgres.Instances,
 		PostgresVolumeSize: fc.Postgres.VolumeSize,
 		TailnetTag:        fc.Tailnet.Tag,
+		MicroVMEnabled:    fc.MicroVM.Enabled,
+		MicroVMNodes:      fc.MicroVM.Nodes,
+		MicroVMServerType: fc.MicroVM.ServerType,
 	}
 	if fc.Tailnet.Enabled {
 		cc.TailnetURL = fc.Tailnet.LoginServer
@@ -121,6 +133,10 @@ func Validate(cc ClusterConfig) error {
 	case "aws", "hetzner", "libvirt":
 	default:
 		return fmt.Errorf("provider: must be aws | hetzner | libvirt (got %q)", cc.Provider)
+	}
+
+	if err := validateMicroVM(cc); err != nil {
+		return err
 	}
 
 	// Without tailnet, the operator's source CIDR is the only thing that
@@ -197,5 +213,49 @@ func Validate(cc ClusterConfig) error {
 		}
 	}
 
+	return nil
+}
+
+// microVMServerFamilies are the only EC2 families that expose nested KVM
+// (`--cpu-options NestedVirtualization=enabled`). Graviton and every older
+// family are unsupported, so a Firecracker pool on AWS must pick one of these.
+var microVMServerFamilies = map[string]bool{"c8i": true, "m8i": true, "r8i": true}
+
+// microVMTooSmallSizes are the EC2 sizes below the .large floor that nested
+// virtualization requires.
+var microVMTooSmallSizes = map[string]bool{"nano": true, "micro": true, "small": true, "medium": true}
+
+// validateMicroVM enforces the Firecracker-pool invariants at load time so a
+// bad SKU or unsupported provider fails before any cloud call — same fail-fast
+// intent as catching a deprecated Hetzner server type in `bonsai plan`.
+func validateMicroVM(cc ClusterConfig) error {
+	if !cc.MicroVMEnabled {
+		return nil
+	}
+	if cc.MicroVMNodes < 1 {
+		return fmt.Errorf("microvm.nodes: must be >= 1 when microvm.enabled")
+	}
+	switch cc.Provider {
+	case "aws", "libvirt":
+	default:
+		return fmt.Errorf("microvm: unsupported on %s (no nested KVM — needs a dedicated/bare-metal host)", cc.Provider)
+	}
+	// libvirt sizes the node locally today, so server_type is ignored there.
+	if cc.Provider != "aws" {
+		return nil
+	}
+	if cc.MicroVMServerType == "" {
+		return fmt.Errorf("microvm.server_type: required on aws (x86 nested-virt SKU, e.g. c8i.large)")
+	}
+	family, size, ok := strings.Cut(cc.MicroVMServerType, ".")
+	if !ok {
+		return fmt.Errorf("microvm.server_type %q: expected an AWS instance type like c8i.large", cc.MicroVMServerType)
+	}
+	if !microVMServerFamilies[family] {
+		return fmt.Errorf("microvm.server_type %q: AWS nested virtualization requires a c8i, m8i, or r8i instance (Graviton and older families are unsupported)", cc.MicroVMServerType)
+	}
+	if microVMTooSmallSizes[size] {
+		return fmt.Errorf("microvm.server_type %q: smallest nested-virt size is .large", cc.MicroVMServerType)
+	}
 	return nil
 }

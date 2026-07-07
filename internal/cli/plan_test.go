@@ -109,3 +109,69 @@ func TestDiffDeclared_postgresVolumeUnchangedIsQuiet(t *testing.T) {
 		t.Fatalf("expected no changes for unchanged volume size, got %+v", changes)
 	}
 }
+
+func TestDiffDeclared_microvmEnableIsCreate(t *testing.T) {
+	was := bcfg.ClusterConfig{}
+	want := bcfg.ClusterConfig{MicroVMEnabled: true, MicroVMNodes: 2, MicroVMServerType: "c8i.large"}
+	changes := diffDeclaredVsDesired(was, want)
+	if len(changes) != 1 || changes[0].kind != "CREATE" || changes[0].resource != "microvm_pool" {
+		t.Fatalf("expected CREATE microvm_pool, got %+v", changes)
+	}
+	if !strings.Contains(changes[0].msg, "c8i.large") {
+		t.Fatalf("expected server type in message, got %q", changes[0].msg)
+	}
+}
+
+func TestDiffDeclared_microvmDisableIsReplace(t *testing.T) {
+	was := bcfg.ClusterConfig{MicroVMEnabled: true, MicroVMNodes: 2}
+	want := bcfg.ClusterConfig{}
+	changes := diffDeclaredVsDesired(was, want)
+	if len(changes) != 1 || changes[0].kind != "REPLACE" || changes[0].resource != "microvm_pool" {
+		t.Fatalf("expected REPLACE microvm_pool, got %+v", changes)
+	}
+	if !strings.Contains(changes[0].msg, "destructive") {
+		t.Fatalf("expected destructive note, got %q", changes[0].msg)
+	}
+}
+
+func TestDiffDeclared_microvmScale(t *testing.T) {
+	was := bcfg.ClusterConfig{MicroVMEnabled: true, MicroVMNodes: 2}
+	want := bcfg.ClusterConfig{MicroVMEnabled: true, MicroVMNodes: 4}
+	changes := diffDeclaredVsDesired(was, want)
+	if len(changes) != 1 || changes[0].kind != "UPDATE" || changes[0].resource != "microvm_nodes" {
+		t.Fatalf("expected UPDATE microvm_nodes, got %+v", changes)
+	}
+	if !strings.Contains(changes[0].msg, "2 → 4") {
+		t.Fatalf("message lost the diff: %q", changes[0].msg)
+	}
+}
+
+func TestDiffDeclared_microvmServerTypeReplace(t *testing.T) {
+	was := bcfg.ClusterConfig{MicroVMEnabled: true, MicroVMNodes: 2, MicroVMServerType: "c8i.large"}
+	want := bcfg.ClusterConfig{MicroVMEnabled: true, MicroVMNodes: 2, MicroVMServerType: "m8i.large"}
+	changes := diffDeclaredVsDesired(was, want)
+	if len(changes) != 1 || changes[0].kind != "REPLACE" || changes[0].resource != "microvm_server_type" {
+		t.Fatalf("expected REPLACE microvm_server_type, got %+v", changes)
+	}
+}
+
+func TestDiffDeclared_microvmNoChange(t *testing.T) {
+	base := bcfg.ClusterConfig{MicroVMEnabled: true, MicroVMNodes: 2, MicroVMServerType: "c8i.large"}
+	if changes := diffDeclaredVsDesired(base, base); len(changes) != 0 {
+		t.Fatalf("expected no changes, got %+v", changes)
+	}
+}
+
+func TestPlanLibvirt_firstGrowIncludesMicrovmPool(t *testing.T) {
+	cfg := bcfg.ClusterConfig{Provider: "libvirt", Workers: 1, MicroVMEnabled: true, MicroVMNodes: 2}
+	changes := planLibvirt(cfg, nil) // nil state = first grow
+	found := false
+	for _, c := range changes {
+		if c.resource == "microvm_pool" && c.kind == "CREATE" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected CREATE microvm_pool on first grow, got %+v", changes)
+	}
+}

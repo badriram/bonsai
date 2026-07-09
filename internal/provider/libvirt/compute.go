@@ -52,7 +52,17 @@ type domainXML struct {
 	Memory    unitVal  `xml:"memory"`
 	VCPU      int      `xml:"vcpu"`
 	OS        osBlock  `xml:"os"`
-	Devices   devices  `xml:"devices"`
+	// Features carries <acpi/>, which x86_64 UEFI mandates ("UEFI requires
+	// ACPI on this architecture"). aarch64 UEFI doesn't, so it's left nil
+	// there to keep the macOS/HVF path byte-for-byte unchanged.
+	Features  *featuresBlock `xml:"features,omitempty"`
+	// CPU is set to host-passthrough on Linux KVM so the guest inherits the
+	// host's virtualization extensions (svm/vmx). Without it, QEMU's default
+	// CPU model hides them and /dev/kvm never appears inside the guest —
+	// which is exactly what Firecracker/Kata microVMs need. Left nil on
+	// macOS/HVF, where the default model is correct and this isn't wired.
+	CPU       *cpuBlock `xml:"cpu,omitempty"`
+	Devices   devices   `xml:"devices"`
 	// QemuCmd is populated on macOS where libvirt can't yet model
 	// vmnet-shared via <interface>; we inject `-netdev vmnet-shared` raw.
 	QemuCmd *qemuCommandline `xml:"qemu:commandline,omitempty"`
@@ -74,11 +84,30 @@ type osBlock struct {
 	// configured for EDK2 only, so SeaBIOS fails to find a bootable entry.
 	Firmware string `xml:"firmware,attr,omitempty"`
 	Type     osType `xml:"type"`
+	// FWConfig steers libvirt's firmware autoselection. On x86_64 Ubuntu the
+	// default `efi` pick is a Secure-Boot OVMF, which rejects Alpine's
+	// unsigned bootloader ("Access Denied -- rejected probably by Secure
+	// Boot") and the guest never boots. Requesting secure-boot=no selects a
+	// plain OVMF. Left nil on aarch64/macOS, whose autoselect boots as-is.
+	FWConfig *fwConfig `xml:"firmware,omitempty"`
+}
+type fwConfig struct {
+	Features []fwFeature `xml:"feature"`
+}
+type fwFeature struct {
+	Enabled string `xml:"enabled,attr"`
+	Name    string `xml:"name,attr"`
 }
 type osType struct {
 	Arch    string `xml:"arch,attr"`
 	Machine string `xml:"machine,attr"`
 	Value   string `xml:",chardata"`
+}
+type cpuBlock struct {
+	Mode string `xml:"mode,attr"`
+}
+type featuresBlock struct {
+	ACPI *struct{} `xml:"acpi"`
 }
 type devices struct {
 	Disks      []disk      `xml:"disk"`
@@ -259,6 +288,16 @@ func (p *Provider) createVM(ctx context.Context, cfg bcfg.ClusterConfig, name, b
 			},
 			Graphics: []graphics{{Type: "vnc", Listen: "127.0.0.1"}},
 		},
+	}
+	if arch == "x86_64" {
+		d.Features = &featuresBlock{ACPI: &struct{}{}}
+		d.OS.FWConfig = &fwConfig{Features: []fwFeature{
+			{Enabled: "no", Name: "enrolled-keys"},
+			{Enabled: "no", Name: "secure-boot"},
+		}}
+	}
+	if d.Type == "kvm" {
+		d.CPU = &cpuBlock{Mode: "host-passthrough"}
 	}
 	if args := guestQemuArgs(name); len(args) > 0 {
 		d.XmlnsQemu = "http://libvirt.org/schemas/domain/qemu/1.0"

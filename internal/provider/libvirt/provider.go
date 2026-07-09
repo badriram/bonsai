@@ -218,6 +218,7 @@ func (p *Provider) Provision(ctx context.Context, cfg bcfg.ClusterConfig) (provi
 		Name:               cfg.Name,
 		Env:                cfg.Env,
 		PostgresVolumeSize: cfg.PostgresVolumeSize,
+		MicroVM:            cfg.MicroVMMode(),
 	})
 	if err != nil {
 		return provider.PlatformOutputs{}, fmt.Errorf("in-cluster bootstrap: %w", err)

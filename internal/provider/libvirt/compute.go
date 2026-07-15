@@ -178,7 +178,7 @@ func (p *Provider) createControlVM(ctx context.Context, cfg bcfg.ClusterConfig, 
 	if err != nil {
 		return "", "", err
 	}
-	uuid, ip, err := p.createVM(ctx, cfg, name, baseImage, script, key)
+	uuid, ip, err := p.createVM(ctx, cfg, name, alpineProfile(baseImage), script, key)
 	if err != nil {
 		return "", "", err
 	}
@@ -209,8 +209,32 @@ func (p *Provider) ensureWorkers(ctx context.Context, cfg bcfg.ClusterConfig, ba
 			return err
 		}
 		name := fmt.Sprintf("bonsai-%s-%s-worker-%d", cfg.Name, cfg.Env, i+1)
-		if _, _, err := p.createVM(ctx, cfg, name, baseImage, script, key); err != nil {
+		if _, _, err := p.createVM(ctx, cfg, name, alpineProfile(baseImage), script, key); err != nil {
 			return fmt.Errorf("worker %d: %w", i+1, err)
+		}
+	}
+	return nil
+}
+
+// ensureMicroVMWorkers creates the Firecracker microVM node pool. These nodes
+// run Ubuntu (glibc-native, BIOS boot) instead of Alpine, install Kata +
+// Firecracker at first boot, and join k3s already carrying the microVM label
+// + NoSchedule taint so only kata-fc pods land on them.
+func (p *Provider) ensureMicroVMWorkers(ctx context.Context, cfg bcfg.ClusterConfig, ubuntuImage string, key *sshKeyPair, controlIP, token string, desired int) error {
+	prof := microvmProfile(ubuntuImage)
+	for i := 0; i < desired; i++ {
+		script, err := renderMicroVMWorkerScript(microvmWorkerVars{
+			K3sVersion: k3sVersionOrDefault(cfg.K3sVersion),
+			ControlIP:  controlIP,
+			Token:      token,
+			NodeIndex:  i + 1,
+		})
+		if err != nil {
+			return err
+		}
+		name := fmt.Sprintf("bonsai-%s-%s-microvm-%d", cfg.Name, cfg.Env, i+1)
+		if _, _, err := p.createVM(ctx, cfg, name, prof, script, key); err != nil {
+			return fmt.Errorf("microvm node %d: %w", i+1, err)
 		}
 	}
 	return nil
@@ -237,16 +261,34 @@ func renderWorkerScriptForCfg(cfg bcfg.ClusterConfig, tailnetCred, controlIP, to
 	})
 }
 
+// vmProfile carries the OS-family-specific bits of a VM: which base image to
+// overlay, how much memory, and the firmware mode. Alpine control/worker nodes
+// boot UEFI (firmware="efi"); the Ubuntu microVM pool boots BIOS (firmware="")
+// and gets more memory to host Firecracker guests.
+type vmProfile struct {
+	baseImage string
+	memoryMB  int
+	firmware  string // "efi" for Alpine UEFI images; "" for Ubuntu BIOS
+}
+
+func alpineProfile(baseImage string) vmProfile {
+	return vmProfile{baseImage: baseImage, memoryMB: defaultMemoryMB, firmware: "efi"}
+}
+
+func microvmProfile(baseImage string) vmProfile {
+	return vmProfile{baseImage: baseImage, memoryMB: microvmNodeMemoryMB, firmware: ""}
+}
+
 // createVM is the shared body for control + worker VM creation: overlay
 // disk → NoCloud ISO → domain XML → define + start → wait for IP.
-func (p *Provider) createVM(ctx context.Context, cfg bcfg.ClusterConfig, name, baseImage, userDataScript string, key *sshKeyPair) (string, string, error) {
+func (p *Provider) createVM(ctx context.Context, cfg bcfg.ClusterConfig, name string, prof vmProfile, userDataScript string, key *sshKeyPair) (string, string, error) {
 	pool := filepath.Join(p.dataDir, cfg.Name+"-"+cfg.Env, "vms")
 	if err := os.MkdirAll(pool, 0o700); err != nil {
 		return "", "", err
 	}
 	overlay := filepath.Join(pool, name+".qcow2")
 	diskGB := provisionedDiskGB(cfg)
-	if _, err := qemuImg(ctx, "create", "-F", "qcow2", "-b", baseImage, "-f", "qcow2", overlay, fmt.Sprintf("%dG", diskGB)); err != nil {
+	if _, err := qemuImg(ctx, "create", "-F", "qcow2", "-b", prof.baseImage, "-f", "qcow2", overlay, fmt.Sprintf("%dG", diskGB)); err != nil {
 		return "", "", fmt.Errorf("qemu-img create overlay: %w", err)
 	}
 	isoPath := filepath.Join(pool, name+"-seed.iso")
@@ -258,10 +300,10 @@ func (p *Provider) createVM(ctx context.Context, cfg bcfg.ClusterConfig, name, b
 	d := domainXML{
 		Type:   defaultDomainType(),
 		Name:   name,
-		Memory: unitVal{Unit: "MiB", Value: defaultMemoryMB},
+		Memory: unitVal{Unit: "MiB", Value: prof.memoryMB},
 		VCPU:   defaultVCPUs,
 		OS: osBlock{
-			Firmware: "efi",
+			Firmware: prof.firmware,
 			Type:     osType{Arch: arch, Machine: machine, Value: "hvm"},
 		},
 		Devices: devices{
@@ -291,10 +333,14 @@ func (p *Provider) createVM(ctx context.Context, cfg bcfg.ClusterConfig, name, b
 	}
 	if arch == "x86_64" {
 		d.Features = &featuresBlock{ACPI: &struct{}{}}
-		d.OS.FWConfig = &fwConfig{Features: []fwFeature{
-			{Enabled: "no", Name: "enrolled-keys"},
-			{Enabled: "no", Name: "secure-boot"},
-		}}
+		// The Secure-Boot opt-out only applies to UEFI firmware autoselection.
+		// BIOS-boot images (Ubuntu minimal) have no <firmware> element.
+		if prof.firmware == "efi" {
+			d.OS.FWConfig = &fwConfig{Features: []fwFeature{
+				{Enabled: "no", Name: "enrolled-keys"},
+				{Enabled: "no", Name: "secure-boot"},
+			}}
+		}
 	}
 	if d.Type == "kvm" {
 		d.CPU = &cpuBlock{Mode: "host-passthrough"}

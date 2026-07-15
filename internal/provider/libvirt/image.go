@@ -17,7 +17,13 @@ import (
 // is shared across clusters — every libvirt cluster on this host uses the
 // same backing file via qcow2 overlays.
 func (p *Provider) ensureBaseImage(ctx context.Context) (string, error) {
-	imageURL := defaultBaseImageURL()
+	return p.ensureImage(ctx, defaultBaseImageURL(), defaultImageSHA256)
+}
+
+// ensureImage downloads any cloud qcow2 into the shared image cache and
+// returns its path, verifying wantSHA when non-empty. The microVM node pool
+// uses this to pull the glibc-native Ubuntu image alongside the Alpine base.
+func (p *Provider) ensureImage(ctx context.Context, imageURL, wantSHA string) (string, error) {
 	u, err := url.Parse(imageURL)
 	if err != nil {
 		return "", err
@@ -57,11 +63,11 @@ func (p *Provider) ensureBaseImage(ctx context.Context) (string, error) {
 		return "", err
 	}
 
-	if defaultImageSHA256 != "" {
+	if wantSHA != "" {
 		got := hex.EncodeToString(hasher.Sum(nil))
-		if got != defaultImageSHA256 {
+		if got != wantSHA {
 			_ = os.Remove(tmp)
-			return "", fmt.Errorf("base image sha256 mismatch: got %s, want %s", got, defaultImageSHA256)
+			return "", fmt.Errorf("image sha256 mismatch for %s: got %s, want %s", imageURL, got, wantSHA)
 		}
 	}
 	if err := os.Rename(tmp, dst); err != nil {

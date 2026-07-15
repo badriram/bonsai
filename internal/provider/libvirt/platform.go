@@ -30,6 +30,27 @@ var alpineCloudImage = map[string]string{
 	"arm64": "https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/cloud/nocloud_alpine-3.20.3-aarch64-uefi-cloudinit-r0.qcow2",
 }
 
+// ubuntuMinimalCloudImage is the glibc-native node OS for the Firecracker
+// microVM pool. Kata's shim binaries are glibc, so the pool nodes can't be
+// Alpine/musl. Ubuntu minimal boots BIOS (no UEFI/Secure-Boot dance) and
+// ships cloud-init, so it slots into the same NoCloud first-boot path.
+var ubuntuMinimalCloudImage = map[string]string{
+	"amd64": "https://cloud-images.ubuntu.com/minimal/releases/resolute/release/ubuntu-26.04-minimal-cloudimg-amd64.img",
+	"arm64": "https://cloud-images.ubuntu.com/minimal/releases/resolute/release/ubuntu-26.04-minimal-cloudimg-arm64.img",
+}
+
+// microvmBaseImageURL picks the Ubuntu minimal cloud qcow2 for the microVM
+// node pool. BONSAI_LIBVIRT_MICROVM_IMAGE_URL overrides (e.g. a baked image).
+func microvmBaseImageURL() string {
+	if v := os.Getenv("BONSAI_LIBVIRT_MICROVM_IMAGE_URL"); v != "" {
+		return v
+	}
+	if u, ok := ubuntuMinimalCloudImage[runtime.GOARCH]; ok {
+		return u
+	}
+	return ubuntuMinimalCloudImage["amd64"]
+}
+
 // libvirtArch translates Go's GOARCH to the QEMU/libvirt arch name. Bonsai
 // only ships images for the two we run on; other hosts must set
 // BONSAI_LIBVIRT_IMAGE_URL and a matching osBlock arch via env.

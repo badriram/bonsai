@@ -41,8 +41,18 @@ type workerTailnetVars struct {
 	TailnetAuthCred  string
 }
 
+type microvmWorkerVars struct {
+	K3sVersion string
+	ControlIP  string
+	Token      string
+	NodeIndex  int
+}
+
 func renderServerScript(v serverVars) (string, error) { return render("userdata/server.sh.tmpl", v) }
 func renderWorkerScript(v workerVars) (string, error) { return render("userdata/worker.sh.tmpl", v) }
+func renderMicroVMWorkerScript(v microvmWorkerVars) (string, error) {
+	return render("userdata/microvm-worker.sh.tmpl", v)
+}
 func renderServerTailnetScript(v serverTailnetVars) (string, error) {
 	return render("userdata/server-tailnet.sh.tmpl", v)
 }

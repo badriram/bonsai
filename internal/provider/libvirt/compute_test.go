@@ -60,6 +60,41 @@ func TestRenderServerScript_emitsRawShellShebang(t *testing.T) {
 	}
 }
 
+func TestRenderMicroVMWorkerScript(t *testing.T) {
+	out, err := renderMicroVMWorkerScript(microvmWorkerVars{
+		K3sVersion: "v1.31.0+k3s1",
+		ControlIP:  "10.0.0.5",
+		Token:      "K10secret",
+		NodeIndex:  1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := out[:12]; got != "#!/bin/bash\n" {
+		t.Fatalf("microvm worker script missing bash shebang: %q", got)
+	}
+	// k3s agent join vars must interpolate.
+	for _, want := range []string{
+		`INSTALL_K3S_VERSION="v1.31.0+k3s1"`,
+		`K3S_URL="https://10.0.0.5:6443"`,
+		`K3S_TOKEN="K10secret"`,
+		"--node-taint bonsai.io/microvm=true:NoSchedule",
+		"--node-label bonsai.io/microvm=true",
+	} {
+		if !contains(out, want) {
+			t.Fatalf("microvm worker script missing %q", want)
+		}
+	}
+	// The k3s containerd template directive must survive Bonsai's own
+	// templating verbatim — not be executed as a Bonsai template.
+	if !contains(out, `{{ template "base" . }}`) {
+		t.Fatalf("k3s config.toml.tmpl base-template directive was not emitted literally:\n%s", out)
+	}
+	if contains(out, "kata-fc") == false {
+		t.Fatalf("missing kata-fc runtime wiring")
+	}
+}
+
 func contains(s, sub string) bool {
 	return len(s) >= len(sub) && (s == sub || indexOf(s, sub) >= 0)
 }

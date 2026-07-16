@@ -62,6 +62,9 @@ type domainXML struct {
 	// which is exactly what Firecracker/Kata microVMs need. Left nil on
 	// macOS/HVF, where the default model is correct and this isn't wired.
 	CPU       *cpuBlock `xml:"cpu,omitempty"`
+	// SysInfo exposes SMBIOS values to the guest (paired with <os><smbios
+	// mode='sysinfo'/>). Used to set the system serial to "ds=nocloud".
+	SysInfo   *sysInfo  `xml:"sysinfo,omitempty"`
 	Devices   devices   `xml:"devices"`
 	// QemuCmd is populated on macOS where libvirt can't yet model
 	// vmnet-shared via <interface>; we inject `-netdev vmnet-shared` raw.
@@ -90,6 +93,9 @@ type osBlock struct {
 	// Boot") and the guest never boots. Requesting secure-boot=no selects a
 	// plain OVMF. Left nil on aarch64/macOS, whose autoselect boots as-is.
 	FWConfig *fwConfig `xml:"firmware,omitempty"`
+	// SMBIOS mode='sysinfo' surfaces the domain's <sysinfo> SMBIOS entries to
+	// the guest firmware (used to set the system serial to ds=nocloud).
+	SMBIOS *smbiosMode `xml:"smbios,omitempty"`
 }
 type fwConfig struct {
 	Features []fwFeature `xml:"feature"`
@@ -105,6 +111,20 @@ type osType struct {
 }
 type cpuBlock struct {
 	Mode string `xml:"mode,attr"`
+}
+type smbiosMode struct {
+	Mode string `xml:"mode,attr"`
+}
+type sysInfo struct {
+	Type   string        `xml:"type,attr"`
+	System sysInfoSystem `xml:"system"`
+}
+type sysInfoSystem struct {
+	Entries []sysInfoEntry `xml:"entry"`
+}
+type sysInfoEntry struct {
+	Name  string `xml:"name,attr"`
+	Value string `xml:",chardata"`
 }
 type featuresBlock struct {
 	ACPI *struct{} `xml:"acpi"`
@@ -269,6 +289,18 @@ type vmProfile struct {
 	baseImage string
 	memoryMB  int
 	firmware  string // "efi" for Alpine UEFI images; "" for Ubuntu BIOS
+	// smbiosSerial, when set, is exposed to the guest as the SMBIOS system
+	// serial number. "ds=nocloud" forces cloud-init's ds-identify to enable
+	// the NoCloud datasource — Ubuntu 26.04's cloud-init doesn't reliably
+	// auto-detect the cidata cdrom (its early generator races the SATA probe),
+	// so without this the guest never runs cloud-init and never DHCPs.
+	smbiosSerial string
+	// seedVirtioDisk attaches the NoCloud seed as a virtio-blk disk instead of
+	// a SATA cdrom. Ubuntu 26.04's ds-identify/cloud-init doesn't reliably see
+	// the cidata label on the slow-probing SATA cdrom (it fell back to the
+	// empty DMI seed → never read meta-data/user-data). virtio-blk is probed
+	// early so blkid finds the cidata label and cloud-init reads the seed.
+	seedVirtioDisk bool
 }
 
 func alpineProfile(baseImage string) vmProfile {
@@ -276,7 +308,7 @@ func alpineProfile(baseImage string) vmProfile {
 }
 
 func microvmProfile(baseImage string) vmProfile {
-	return vmProfile{baseImage: baseImage, memoryMB: microvmNodeMemoryMB, firmware: ""}
+	return vmProfile{baseImage: baseImage, memoryMB: microvmNodeMemoryMB, firmware: "", smbiosSerial: "ds=nocloud", seedVirtioDisk: true}
 }
 
 // createVM is the shared body for control + worker VM creation: overlay
@@ -297,6 +329,17 @@ func (p *Provider) createVM(ctx context.Context, cfg bcfg.ClusterConfig, name st
 	}
 
 	arch, machine := libvirtArch()
+	seedDisk := disk{
+		Type:   "file",
+		Device: "cdrom",
+		Driver: diskDriver{Name: "qemu", Type: "raw"},
+		Source: diskSource{File: isoPath},
+		Target: diskTarget{Dev: "sda", Bus: "sata"},
+	}
+	if prof.seedVirtioDisk {
+		seedDisk.Device = "disk"
+		seedDisk.Target = diskTarget{Dev: "vdb", Bus: "virtio"}
+	}
 	d := domainXML{
 		Type:   defaultDomainType(),
 		Name:   name,
@@ -315,13 +358,7 @@ func (p *Provider) createVM(ctx context.Context, cfg bcfg.ClusterConfig, name st
 					Source: diskSource{File: overlay},
 					Target: diskTarget{Dev: "vda", Bus: "virtio"},
 				},
-				{
-					Type:   "file",
-					Device: "cdrom",
-					Driver: diskDriver{Name: "qemu", Type: "raw"},
-					Source: diskSource{File: isoPath},
-					Target: diskTarget{Dev: "sda", Bus: "sata"},
-				},
+				seedDisk,
 			},
 			Interfaces: guestInterfaces(name),
 			Console: consoleBlk{Type: "pty"},
@@ -344,6 +381,13 @@ func (p *Provider) createVM(ctx context.Context, cfg bcfg.ClusterConfig, name st
 	}
 	if d.Type == "kvm" {
 		d.CPU = &cpuBlock{Mode: "host-passthrough"}
+	}
+	if prof.smbiosSerial != "" {
+		d.OS.SMBIOS = &smbiosMode{Mode: "sysinfo"}
+		d.SysInfo = &sysInfo{
+			Type:   "smbios",
+			System: sysInfoSystem{Entries: []sysInfoEntry{{Name: "serial", Value: prof.smbiosSerial}}},
+		}
 	}
 	if args := guestQemuArgs(name); len(args) > 0 {
 		d.XmlnsQemu = "http://libvirt.org/schemas/domain/qemu/1.0"

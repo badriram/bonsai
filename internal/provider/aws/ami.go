@@ -8,7 +8,24 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
 )
+
+// ubuntuMicroVMAMIParam is Canonical's public SSM parameter for the current
+// Ubuntu 26.04 x86_64 cloud AMI. The microVM pool runs Ubuntu (glibc-native)
+// rather than the arm64 AL2023 default: Kata's binaries are glibc, and AWS
+// nested KVM is x86-only. Resolving via SSM means no hardcoded, region-varying
+// AMI IDs and always the latest patched image.
+const ubuntuMicroVMAMIParam = "/aws/service/canonical/ubuntu/server/26.04/stable/current/amd64/hvm/ebs-gp3/ami-id"
+
+// resolveMicroVMAMI returns the x86_64 Ubuntu AMI for the Firecracker node pool.
+func (p *Provider) resolveMicroVMAMI(ctx context.Context) (string, error) {
+	out, err := p.ssm.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(ubuntuMicroVMAMIParam)})
+	if err != nil {
+		return "", fmt.Errorf("resolve Ubuntu microVM AMI from %s: %w", ubuntuMicroVMAMIParam, err)
+	}
+	return aws.ToString(out.Parameter.Value), nil
+}
 
 // resolveNodeAMI returns the AMI to launch nodes from.
 //

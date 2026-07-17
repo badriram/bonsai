@@ -159,6 +159,12 @@ func (p *Provider) Provision(ctx context.Context, cfg bcfg.ClusterConfig) (provi
 		return provider.PlatformOutputs{}, err
 	}
 
+	if cfg.MicroVMMode() {
+		if err := p.ensureMicroVMPool(ctx, cfg, net, instanceProfile, controlURL); err != nil {
+			return provider.PlatformOutputs{}, fmt.Errorf("microvm pool: %w", err)
+		}
+	}
+
 	kubeconfig, err := p.store.Read(ctx, cfg.SSMPathPrefix()+"kubeconfig")
 	if err != nil {
 		return provider.PlatformOutputs{}, fmt.Errorf("fetch kubeconfig: %w", err)
@@ -171,6 +177,7 @@ func (p *Provider) Provision(ctx context.Context, cfg bcfg.ClusterConfig) (provi
 		BackupBucket:       backupBucket,
 		BackupRegion:       p.awsCfg.Region,
 		PostgresVolumeSize: cfg.PostgresVolumeSize,
+		MicroVM:            cfg.MicroVMMode(),
 	})
 	if err != nil {
 		return provider.PlatformOutputs{}, fmt.Errorf("in-cluster bootstrap: %w", err)

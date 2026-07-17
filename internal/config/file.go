@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -216,10 +217,15 @@ func Validate(cc ClusterConfig) error {
 	return nil
 }
 
-// microVMServerFamilies are the only EC2 families that expose nested KVM
-// (`--cpu-options NestedVirtualization=enabled`). Graviton and every older
-// family are unsupported, so a Firecracker pool on AWS must pick one of these.
-var microVMServerFamilies = map[string]bool{"c8i": true, "m8i": true, "r8i": true}
+// microVMFamilyPattern matches the EC2 families that expose nested KVM: x86
+// Intel 7th/8th-gen c/m/r/x/i instances, optionally with the -flex or d suffix
+// — e.g. c8i, m8i-flex, r8id, c7i-flex, x8i, i7i. Graviton (g-suffix),
+// burstable (t-family), and older generations are rejected. AWS keeps
+// expanding the supported set and exposes no DescribeInstanceTypes capability
+// flag for nested virt, so this is a fail-fast heuristic for the obvious
+// mistakes (Graviton, older gens); a rare unsupported SKU that slips through
+// still fails at launch with AWS's own error.
+var microVMFamilyPattern = regexp.MustCompile(`^[cmrxi][78]i(d|-flex)?$`)
 
 // microVMTooSmallSizes are the EC2 sizes below the .large floor that nested
 // virtualization requires.
@@ -251,8 +257,8 @@ func validateMicroVM(cc ClusterConfig) error {
 	if !ok {
 		return fmt.Errorf("microvm.server_type %q: expected an AWS instance type like c8i.large", cc.MicroVMServerType)
 	}
-	if !microVMServerFamilies[family] {
-		return fmt.Errorf("microvm.server_type %q: AWS nested virtualization requires a c8i, m8i, or r8i instance (Graviton and older families are unsupported)", cc.MicroVMServerType)
+	if !microVMFamilyPattern.MatchString(family) {
+		return fmt.Errorf("microvm.server_type %q: AWS nested virtualization requires an x86 Intel 7th/8th-gen instance (c8i/m8i/r8i, incl. -flex or d, or c7i/m7i/r7i/x8i/i7i); Graviton, burstable, and older families are unsupported", cc.MicroVMServerType)
 	}
 	if microVMTooSmallSizes[size] {
 		return fmt.Errorf("microvm.server_type %q: smallest nested-virt size is .large", cc.MicroVMServerType)

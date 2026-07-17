@@ -3,6 +3,7 @@ package aws
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
@@ -50,6 +51,13 @@ func (p *Provider) ensureControlEIP(ctx context.Context, name, env string) (cont
 // AWS makes this idempotent: re-associating to the same instance is a no-op,
 // and associating to a different instance disassociates the old one first.
 func (p *Provider) associateControlEIP(ctx context.Context, eip controlEIP, instanceID string) error {
+	// AssociateAddress rejects a still-pending instance, so wait for it to
+	// reach running first. This also gets the EIP attached before k3s finishes
+	// bootstrapping its TLS cert, so the cert SAN and the endpoint agree.
+	waiter := ec2.NewInstanceRunningWaiter(p.ec2)
+	if err := waiter.Wait(ctx, &ec2.DescribeInstancesInput{InstanceIds: []string{instanceID}}, 3*time.Minute); err != nil {
+		return fmt.Errorf("wait for control instance %s to be running: %w", instanceID, err)
+	}
 	_, err := p.ec2.AssociateAddress(ctx, &ec2.AssociateAddressInput{
 		AllocationId:       aws.String(eip.AllocationID),
 		InstanceId:         aws.String(instanceID),

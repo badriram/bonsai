@@ -143,8 +143,15 @@ func (p *Provider) Provision(ctx context.Context, cfg bcfg.ClusterConfig) (provi
 		if err := p.associateControlEIP(ctx, eip, controlInstanceID); err != nil {
 			return provider.PlatformOutputs{}, fmt.Errorf("associate control EIP: %w", err)
 		}
+		privIP, err := p.instancePrivateIP(ctx, controlInstanceID)
+		if err != nil {
+			return provider.PlatformOutputs{}, fmt.Errorf("control plane private IP: %w", err)
+		}
+		// Operators reach the API via the EIP from outside the VPC; workers and
+		// microVM nodes join via the private IP (the EIP isn't reachable from
+		// inside the VPC). The k3s cert covers both.
 		controlURL = "https://" + eip.PublicIP + ":6443"
-		workerOpt = workerOpts{ControlPlaneURL: controlURL}
+		workerOpt = workerOpts{ControlPlaneURL: "https://" + privIP + ":6443"}
 	}
 
 	if err := p.waitForK3sReady(ctx, cfg.Name, cfg.Env); err != nil {
@@ -160,7 +167,9 @@ func (p *Provider) Provision(ctx context.Context, cfg bcfg.ClusterConfig) (provi
 	}
 
 	if cfg.MicroVMMode() {
-		if err := p.ensureMicroVMPool(ctx, cfg, net, instanceProfile, controlURL); err != nil {
+		// microVM nodes join from inside the VPC, same as workers — use the
+		// worker join URL (private IP on the EIP path), not the operator EIP.
+		if err := p.ensureMicroVMPool(ctx, cfg, net, instanceProfile, workerOpt.ControlPlaneURL); err != nil {
 			return provider.PlatformOutputs{}, fmt.Errorf("microvm pool: %w", err)
 		}
 	}

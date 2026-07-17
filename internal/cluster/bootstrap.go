@@ -22,6 +22,7 @@ type Config struct {
 	BackupBucket       string // S3 bucket for CNPG backups
 	BackupRegion       string
 	PostgresVolumeSize string // Kubernetes Quantity, e.g. "10Gi"
+	MicroVM            bool   // install the kata-fc RuntimeClass for the Firecracker pool
 }
 
 // Outputs are the connection strings Bonsai writes back to Parameter Store
@@ -80,6 +81,11 @@ func Bootstrap(ctx context.Context, c Config) (Outputs, error) {
 	}
 	if err := installSystemUpgradeController(ctx, clients.rest, clients.dyn); err != nil {
 		return Outputs{}, fmt.Errorf("system-upgrade-controller: %w", err)
+	}
+	if c.MicroVM {
+		if err := ensureKataRuntimeClass(ctx, clients.k8s); err != nil {
+			return Outputs{}, fmt.Errorf("kata-fc runtimeclass: %w", err)
+		}
 	}
 
 	pgSecrets := map[string]string{

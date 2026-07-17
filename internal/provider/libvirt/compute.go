@@ -52,7 +52,20 @@ type domainXML struct {
 	Memory    unitVal  `xml:"memory"`
 	VCPU      int      `xml:"vcpu"`
 	OS        osBlock  `xml:"os"`
-	Devices   devices  `xml:"devices"`
+	// Features carries <acpi/>, which x86_64 UEFI mandates ("UEFI requires
+	// ACPI on this architecture"). aarch64 UEFI doesn't, so it's left nil
+	// there to keep the macOS/HVF path byte-for-byte unchanged.
+	Features  *featuresBlock `xml:"features,omitempty"`
+	// CPU is set to host-passthrough on Linux KVM so the guest inherits the
+	// host's virtualization extensions (svm/vmx). Without it, QEMU's default
+	// CPU model hides them and /dev/kvm never appears inside the guest —
+	// which is exactly what Firecracker/Kata microVMs need. Left nil on
+	// macOS/HVF, where the default model is correct and this isn't wired.
+	CPU       *cpuBlock `xml:"cpu,omitempty"`
+	// SysInfo exposes SMBIOS values to the guest (paired with <os><smbios
+	// mode='sysinfo'/>). Used to set the system serial to "ds=nocloud".
+	SysInfo   *sysInfo  `xml:"sysinfo,omitempty"`
+	Devices   devices   `xml:"devices"`
 	// QemuCmd is populated on macOS where libvirt can't yet model
 	// vmnet-shared via <interface>; we inject `-netdev vmnet-shared` raw.
 	QemuCmd *qemuCommandline `xml:"qemu:commandline,omitempty"`
@@ -74,11 +87,47 @@ type osBlock struct {
 	// configured for EDK2 only, so SeaBIOS fails to find a bootable entry.
 	Firmware string `xml:"firmware,attr,omitempty"`
 	Type     osType `xml:"type"`
+	// FWConfig steers libvirt's firmware autoselection. On x86_64 Ubuntu the
+	// default `efi` pick is a Secure-Boot OVMF, which rejects Alpine's
+	// unsigned bootloader ("Access Denied -- rejected probably by Secure
+	// Boot") and the guest never boots. Requesting secure-boot=no selects a
+	// plain OVMF. Left nil on aarch64/macOS, whose autoselect boots as-is.
+	FWConfig *fwConfig `xml:"firmware,omitempty"`
+	// SMBIOS mode='sysinfo' surfaces the domain's <sysinfo> SMBIOS entries to
+	// the guest firmware (used to set the system serial to ds=nocloud).
+	SMBIOS *smbiosMode `xml:"smbios,omitempty"`
+}
+type fwConfig struct {
+	Features []fwFeature `xml:"feature"`
+}
+type fwFeature struct {
+	Enabled string `xml:"enabled,attr"`
+	Name    string `xml:"name,attr"`
 }
 type osType struct {
 	Arch    string `xml:"arch,attr"`
 	Machine string `xml:"machine,attr"`
 	Value   string `xml:",chardata"`
+}
+type cpuBlock struct {
+	Mode string `xml:"mode,attr"`
+}
+type smbiosMode struct {
+	Mode string `xml:"mode,attr"`
+}
+type sysInfo struct {
+	Type   string        `xml:"type,attr"`
+	System sysInfoSystem `xml:"system"`
+}
+type sysInfoSystem struct {
+	Entries []sysInfoEntry `xml:"entry"`
+}
+type sysInfoEntry struct {
+	Name  string `xml:"name,attr"`
+	Value string `xml:",chardata"`
+}
+type featuresBlock struct {
+	ACPI *struct{} `xml:"acpi"`
 }
 type devices struct {
 	Disks      []disk      `xml:"disk"`
@@ -149,7 +198,7 @@ func (p *Provider) createControlVM(ctx context.Context, cfg bcfg.ClusterConfig, 
 	if err != nil {
 		return "", "", err
 	}
-	uuid, ip, err := p.createVM(ctx, cfg, name, baseImage, script, key)
+	uuid, ip, err := p.createVM(ctx, cfg, name, alpineProfile(baseImage), script, key)
 	if err != nil {
 		return "", "", err
 	}
@@ -180,8 +229,32 @@ func (p *Provider) ensureWorkers(ctx context.Context, cfg bcfg.ClusterConfig, ba
 			return err
 		}
 		name := fmt.Sprintf("bonsai-%s-%s-worker-%d", cfg.Name, cfg.Env, i+1)
-		if _, _, err := p.createVM(ctx, cfg, name, baseImage, script, key); err != nil {
+		if _, _, err := p.createVM(ctx, cfg, name, alpineProfile(baseImage), script, key); err != nil {
 			return fmt.Errorf("worker %d: %w", i+1, err)
+		}
+	}
+	return nil
+}
+
+// ensureMicroVMWorkers creates the Firecracker microVM node pool. These nodes
+// run Ubuntu (glibc-native, BIOS boot) instead of Alpine, install Kata +
+// Firecracker at first boot, and join k3s already carrying the microVM label
+// + NoSchedule taint so only kata-fc pods land on them.
+func (p *Provider) ensureMicroVMWorkers(ctx context.Context, cfg bcfg.ClusterConfig, ubuntuImage string, key *sshKeyPair, controlIP, token string, desired int) error {
+	prof := microvmProfile(ubuntuImage)
+	for i := 0; i < desired; i++ {
+		script, err := renderMicroVMWorkerScript(microvmWorkerVars{
+			K3sVersion: k3sVersionOrDefault(cfg.K3sVersion),
+			ControlIP:  controlIP,
+			Token:      token,
+			NodeIndex:  i + 1,
+		})
+		if err != nil {
+			return err
+		}
+		name := fmt.Sprintf("bonsai-%s-%s-microvm-%d", cfg.Name, cfg.Env, i+1)
+		if _, _, err := p.createVM(ctx, cfg, name, prof, script, key); err != nil {
+			return fmt.Errorf("microvm node %d: %w", i+1, err)
 		}
 	}
 	return nil
@@ -208,16 +281,46 @@ func renderWorkerScriptForCfg(cfg bcfg.ClusterConfig, tailnetCred, controlIP, to
 	})
 }
 
+// vmProfile carries the OS-family-specific bits of a VM: which base image to
+// overlay, how much memory, and the firmware mode. Alpine control/worker nodes
+// boot UEFI (firmware="efi"); the Ubuntu microVM pool boots BIOS (firmware="")
+// and gets more memory to host Firecracker guests.
+type vmProfile struct {
+	baseImage string
+	memoryMB  int
+	firmware  string // "efi" for Alpine UEFI images; "" for Ubuntu BIOS
+	// smbiosSerial, when set, is exposed to the guest as the SMBIOS system
+	// serial number. "ds=nocloud" forces cloud-init's ds-identify to enable
+	// the NoCloud datasource — Ubuntu 26.04's cloud-init doesn't reliably
+	// auto-detect the cidata cdrom (its early generator races the SATA probe),
+	// so without this the guest never runs cloud-init and never DHCPs.
+	smbiosSerial string
+	// seedVirtioDisk attaches the NoCloud seed as a virtio-blk disk instead of
+	// a SATA cdrom. Ubuntu 26.04's ds-identify/cloud-init doesn't reliably see
+	// the cidata label on the slow-probing SATA cdrom (it fell back to the
+	// empty DMI seed → never read meta-data/user-data). virtio-blk is probed
+	// early so blkid finds the cidata label and cloud-init reads the seed.
+	seedVirtioDisk bool
+}
+
+func alpineProfile(baseImage string) vmProfile {
+	return vmProfile{baseImage: baseImage, memoryMB: defaultMemoryMB, firmware: "efi"}
+}
+
+func microvmProfile(baseImage string) vmProfile {
+	return vmProfile{baseImage: baseImage, memoryMB: microvmNodeMemoryMB, firmware: "", smbiosSerial: "ds=nocloud", seedVirtioDisk: true}
+}
+
 // createVM is the shared body for control + worker VM creation: overlay
 // disk → NoCloud ISO → domain XML → define + start → wait for IP.
-func (p *Provider) createVM(ctx context.Context, cfg bcfg.ClusterConfig, name, baseImage, userDataScript string, key *sshKeyPair) (string, string, error) {
+func (p *Provider) createVM(ctx context.Context, cfg bcfg.ClusterConfig, name string, prof vmProfile, userDataScript string, key *sshKeyPair) (string, string, error) {
 	pool := filepath.Join(p.dataDir, cfg.Name+"-"+cfg.Env, "vms")
 	if err := os.MkdirAll(pool, 0o700); err != nil {
 		return "", "", err
 	}
 	overlay := filepath.Join(pool, name+".qcow2")
 	diskGB := provisionedDiskGB(cfg)
-	if _, err := qemuImg(ctx, "create", "-F", "qcow2", "-b", baseImage, "-f", "qcow2", overlay, fmt.Sprintf("%dG", diskGB)); err != nil {
+	if _, err := qemuImg(ctx, "create", "-F", "qcow2", "-b", prof.baseImage, "-f", "qcow2", overlay, fmt.Sprintf("%dG", diskGB)); err != nil {
 		return "", "", fmt.Errorf("qemu-img create overlay: %w", err)
 	}
 	isoPath := filepath.Join(pool, name+"-seed.iso")
@@ -226,13 +329,24 @@ func (p *Provider) createVM(ctx context.Context, cfg bcfg.ClusterConfig, name, b
 	}
 
 	arch, machine := libvirtArch()
+	seedDisk := disk{
+		Type:   "file",
+		Device: "cdrom",
+		Driver: diskDriver{Name: "qemu", Type: "raw"},
+		Source: diskSource{File: isoPath},
+		Target: diskTarget{Dev: "sda", Bus: "sata"},
+	}
+	if prof.seedVirtioDisk {
+		seedDisk.Device = "disk"
+		seedDisk.Target = diskTarget{Dev: "vdb", Bus: "virtio"}
+	}
 	d := domainXML{
 		Type:   defaultDomainType(),
 		Name:   name,
-		Memory: unitVal{Unit: "MiB", Value: defaultMemoryMB},
+		Memory: unitVal{Unit: "MiB", Value: prof.memoryMB},
 		VCPU:   defaultVCPUs,
 		OS: osBlock{
-			Firmware: "efi",
+			Firmware: prof.firmware,
 			Type:     osType{Arch: arch, Machine: machine, Value: "hvm"},
 		},
 		Devices: devices{
@@ -244,13 +358,7 @@ func (p *Provider) createVM(ctx context.Context, cfg bcfg.ClusterConfig, name, b
 					Source: diskSource{File: overlay},
 					Target: diskTarget{Dev: "vda", Bus: "virtio"},
 				},
-				{
-					Type:   "file",
-					Device: "cdrom",
-					Driver: diskDriver{Name: "qemu", Type: "raw"},
-					Source: diskSource{File: isoPath},
-					Target: diskTarget{Dev: "sda", Bus: "sata"},
-				},
+				seedDisk,
 			},
 			Interfaces: guestInterfaces(name),
 			Console: consoleBlk{Type: "pty"},
@@ -259,6 +367,27 @@ func (p *Provider) createVM(ctx context.Context, cfg bcfg.ClusterConfig, name, b
 			},
 			Graphics: []graphics{{Type: "vnc", Listen: "127.0.0.1"}},
 		},
+	}
+	if arch == "x86_64" {
+		d.Features = &featuresBlock{ACPI: &struct{}{}}
+		// The Secure-Boot opt-out only applies to UEFI firmware autoselection.
+		// BIOS-boot images (Ubuntu minimal) have no <firmware> element.
+		if prof.firmware == "efi" {
+			d.OS.FWConfig = &fwConfig{Features: []fwFeature{
+				{Enabled: "no", Name: "enrolled-keys"},
+				{Enabled: "no", Name: "secure-boot"},
+			}}
+		}
+	}
+	if d.Type == "kvm" {
+		d.CPU = &cpuBlock{Mode: "host-passthrough"}
+	}
+	if prof.smbiosSerial != "" {
+		d.OS.SMBIOS = &smbiosMode{Mode: "sysinfo"}
+		d.SysInfo = &sysInfo{
+			Type:   "smbios",
+			System: sysInfoSystem{Entries: []sysInfoEntry{{Name: "serial", Value: prof.smbiosSerial}}},
+		}
 	}
 	if args := guestQemuArgs(name); len(args) > 0 {
 		d.XmlnsQemu = "http://libvirt.org/schemas/domain/qemu/1.0"

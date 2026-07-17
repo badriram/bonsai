@@ -41,6 +41,10 @@ const (
 	defaultMemoryMB    = 2048
 	defaultVCPUs       = 2
 
+	// microVM pool nodes host Firecracker guests (Kata default 2048 MiB each)
+	// plus k3s + the node OS, so they need more headroom than a normal node.
+	microvmNodeMemoryMB = 4096
+
 	// 10 min — Alpine first boot + cloud-init + cgroups + apk add + k3s
 	// install + sshd start takes 5–6 min on macOS HVF; doubling that for
 	// slower hosts and image-pull latency.
@@ -195,6 +199,17 @@ func (p *Provider) Provision(ctx context.Context, cfg bcfg.ClusterConfig) (provi
 		return provider.PlatformOutputs{}, fmt.Errorf("workers: %w", err)
 	}
 
+	if cfg.MicroVMMode() {
+		progress.Step("provisioning %d Firecracker microVM node(s) (Ubuntu + Kata)", cfg.MicroVMNodes)
+		ubuntuImage, err := p.ensureImage(ctx, microvmBaseImageURL(), "")
+		if err != nil {
+			return provider.PlatformOutputs{}, fmt.Errorf("microvm base image: %w", err)
+		}
+		if err := p.ensureMicroVMWorkers(ctx, cfg, ubuntuImage, sshKey, controlIP, token, cfg.MicroVMNodes); err != nil {
+			return provider.PlatformOutputs{}, fmt.Errorf("microvm nodes: %w", err)
+		}
+	}
+
 	progress.Step("running in-cluster bootstrap (helm: cnpg, valkey, kured, suc)")
 	bootstrapKubeconfig := kubeconfig
 	if runtime.GOOS == "darwin" && !cfg.TailnetMode() {
@@ -218,6 +233,7 @@ func (p *Provider) Provision(ctx context.Context, cfg bcfg.ClusterConfig) (provi
 		Name:               cfg.Name,
 		Env:                cfg.Env,
 		PostgresVolumeSize: cfg.PostgresVolumeSize,
+		MicroVM:            cfg.MicroVMMode(),
 	})
 	if err != nil {
 		return provider.PlatformOutputs{}, fmt.Errorf("in-cluster bootstrap: %w", err)

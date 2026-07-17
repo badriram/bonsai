@@ -66,6 +66,9 @@ func newPlanCommand() *cobra.Command {
 	cmd.Flags().StringVar(&cfg.TailnetKeyFile, "tailnet-key-file", "", "")
 	cmd.Flags().StringVar(&cfg.TailnetKeySSMPath, "tailnet-key-ssm", "", "")
 	cmd.Flags().StringVar(&cfg.TailnetTag, "tailnet-tag", "tag:bonsai", "")
+	cmd.Flags().BoolVar(&cfg.MicroVMEnabled, "microvm", false, "")
+	cmd.Flags().IntVar(&cfg.MicroVMNodes, "microvm-nodes", 0, "")
+	cmd.Flags().StringVar(&cfg.MicroVMServerType, "microvm-server-type", "", "")
 	return cmd
 }
 
@@ -103,10 +106,14 @@ func planLibvirt(cfg bcfg.ClusterConfig, st *state.State) []change {
 		if workers < 1 {
 			workers = 1
 		}
-		return []change{
+		out := []change{
 			{kind: "CREATE", resource: "control_plane", msg: fmt.Sprintf("%d libvirt VM(s)", ctrl)},
 			{kind: "CREATE", resource: "workers", msg: fmt.Sprintf("%d libvirt VM(s)", workers)},
 		}
+		if cfg.MicroVMMode() {
+			out = append(out, change{kind: "CREATE", resource: "microvm_pool", msg: fmt.Sprintf("%d Firecracker node(s)", cfg.MicroVMNodes)})
+		}
+		return out
 	}
 	return diffDeclaredVsDesired(st.Declared, cfg)
 }
@@ -224,8 +231,33 @@ func diffDeclaredVsDesired(was, want bcfg.ClusterConfig) []change {
 	if was.TailnetMode() != want.TailnetMode() {
 		out = append(out, change{kind: "REPLACE", resource: "tailnet_mode", msg: fmt.Sprintf("toggle %v → %v (architecture change — destroy + grow required)", was.TailnetMode(), want.TailnetMode())})
 	}
+	out = append(out, diffMicroVM(was, want)...)
 	if c := diffPostgresVolumeSize(was, want); c != nil {
 		out = append(out, *c)
+	}
+	return out
+}
+
+// diffMicroVM reports how the Firecracker pool changes. Enabling it is
+// additive (CREATE); disabling tears the pool down (REPLACE). While enabled,
+// node count scales in place (UPDATE) but a SKU change rotates every pool node
+// (REPLACE), mirroring worker_server_type.
+func diffMicroVM(was, want bcfg.ClusterConfig) []change {
+	if was.MicroVMMode() != want.MicroVMMode() {
+		if want.MicroVMMode() {
+			return []change{{kind: "CREATE", resource: "microvm_pool", msg: fmt.Sprintf("%d Firecracker node(s), type=%s", want.MicroVMNodes, nonEmpty(want.MicroVMServerType, "<provider default>"))}}
+		}
+		return []change{{kind: "REPLACE", resource: "microvm_pool", msg: "disable — tears down the Firecracker node pool (destructive)"}}
+	}
+	if !want.MicroVMMode() {
+		return nil
+	}
+	var out []change
+	if was.MicroVMNodes != want.MicroVMNodes {
+		out = append(out, change{kind: "UPDATE", resource: "microvm_nodes", msg: fmt.Sprintf("count %d → %d", was.MicroVMNodes, want.MicroVMNodes)})
+	}
+	if want.MicroVMServerType != "" && was.MicroVMServerType != want.MicroVMServerType {
+		out = append(out, change{kind: "REPLACE", resource: "microvm_server_type", msg: fmt.Sprintf("%q → %q (destructive — rotates the Firecracker pool)", was.MicroVMServerType, want.MicroVMServerType)})
 	}
 	return out
 }

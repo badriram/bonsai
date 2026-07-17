@@ -1,0 +1,88 @@
+#!/bin/bash
+# Bonsai libvirt microVM-pool worker first-boot (Ubuntu, glibc-native).
+# Installs Kata Containers + Firecracker, wires them into k3s's containerd via
+# a devmapper snapshotter, and joins the cluster as an agent already carrying
+# the microVM label + NoSchedule taint. glibc-native means Kata's shim binaries
+# run as-is — none of the Alpine/musl glibc-compat gymnastics.
+set -euo pipefail
+
+KATA_VER="3.32.0"
+POOL="katathin"
+DM_DIR="/var/lib/containerd/devmapper"
+
+echo "bonsai: installing deps"
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq dmsetup zstd curl >/dev/null
+
+echo "bonsai: installing kata-static ${KATA_VER}"
+if [ ! -x /opt/kata/bin/kata-runtime ]; then
+  curl -fsSL "https://github.com/kata-containers/kata-containers/releases/download/${KATA_VER}/kata-static-${KATA_VER}-amd64.tar.zst" -o /tmp/kata.tar.zst
+  zstd -dc /tmp/kata.tar.zst | tar -x -C /
+  rm -f /tmp/kata.tar.zst
+fi
+ln -sf /opt/kata/bin/containerd-shim-kata-v2 /usr/local/bin/containerd-shim-kata-v2
+
+echo "bonsai: devmapper thin-pool (reboot-safe via oneshot before k3s-agent)"
+cat > /usr/local/bin/bonsai-devmapper-setup <<'SETUP'
+#!/bin/bash
+set -e
+POOL="katathin"
+DM_DIR="/var/lib/containerd/devmapper"
+mkdir -p "$DM_DIR"
+[ -f "$DM_DIR/data" ] || truncate -s 20G "$DM_DIR/data"
+[ -f "$DM_DIR/meta" ] || truncate -s 2G  "$DM_DIR/meta"
+dmsetup info "$POOL" >/dev/null 2>&1 && exit 0
+DATA=$(losetup --find --show "$DM_DIR/data")
+META=$(losetup --find --show "$DM_DIR/meta")
+SECTORS=$(( $(blockdev --getsize64 "$DATA") / 512 ))
+dmsetup create "$POOL" --table "0 $SECTORS thin-pool $META $DATA 128 32768"
+SETUP
+chmod +x /usr/local/bin/bonsai-devmapper-setup
+cat > /etc/systemd/system/bonsai-devmapper.service <<'UNIT'
+[Unit]
+Description=Bonsai devmapper thin-pool for Kata/Firecracker
+After=local-fs.target
+Before=k3s-agent.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/bonsai-devmapper-setup
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl enable bonsai-devmapper.service
+systemctl start bonsai-devmapper.service
+
+echo "bonsai: k3s containerd config (devmapper snapshotter + kata-fc runtime)"
+mkdir -p /var/lib/rancher/k3s/agent/etc/containerd
+cat > /var/lib/rancher/k3s/agent/etc/containerd/config.toml.tmpl <<'CONTAINERD'
+{{`{{ template "base" . }}`}}
+
+[plugins."io.containerd.snapshotter.v1.devmapper"]
+  pool_name = "katathin"
+  root_path = "/var/lib/containerd/devmapper"
+  base_image_size = "4GB"
+  discard_blocks = true
+
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata-fc]
+  runtime_type = "io.containerd.kata.v2"
+  snapshotter = "devmapper"
+  [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata-fc.options]
+    ConfigPath = "/opt/kata/share/defaults/kata-containers/configuration-fc.toml"
+CONTAINERD
+
+echo "bonsai: joining cluster as microVM agent"
+for attempt in 1 2 3 4 5; do
+  curl -sfL https://get.k3s.io | \
+    INSTALL_K3S_VERSION="{{.K3sVersion}}" \
+    K3S_URL="https://{{.ControlIP}}:6443" \
+    K3S_TOKEN="{{.Token}}" \
+    sh -s - agent \
+      --node-label bonsai.io/microvm=true \
+      --node-taint bonsai.io/microvm=true:NoSchedule && break
+  echo "bonsai: k3s agent install attempt $attempt failed; retrying" >&2
+  sleep $((attempt * 5))
+done
+
+touch /var/lib/bonsai-microvm-ready

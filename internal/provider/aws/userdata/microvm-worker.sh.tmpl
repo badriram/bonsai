@@ -68,6 +68,17 @@ cat > /var/lib/rancher/k3s/agent/etc/containerd/config.toml.tmpl <<'CONTAINERD'
   base_image_size = "4GB"
   discard_blocks = true
 
+# containerd 2.x unpacks images through the transfer service. Declaring an
+# explicit unpack_config REPLACES the built-in default (overlayfs), so we must
+# list BOTH the default snapshotter (runc/normal pods) and devmapper (kata-fc);
+# omitting overlayfs breaks image pulls for every pod on the node.
+[[plugins."io.containerd.transfer.v1.local".unpack_config]]
+  platform = "linux/amd64"
+  snapshotter = "overlayfs"
+[[plugins."io.containerd.transfer.v1.local".unpack_config]]
+  platform = "linux/amd64"
+  snapshotter = "devmapper"
+
 [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata-fc]
   runtime_type = "io.containerd.kata.v2"
   snapshotter = "devmapper"

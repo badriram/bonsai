@@ -27,8 +27,10 @@ func (p *Provider) Destroy(ctx context.Context, name, env string) error {
 		label string
 		fn    func() error
 	}{
-		{"asg", func() error { return p.destroyASG(ctx, name, env) }},
-		{"launch-template", func() error { return p.destroyLaunchTemplate(ctx, name, env) }},
+		{"asg", func() error { return p.destroyASG(ctx, name, env, "workers") }},
+		{"microvm-asg", func() error { return p.destroyASG(ctx, name, env, "microvm") }},
+		{"launch-template", func() error { return p.destroyLaunchTemplate(ctx, name, env, "worker") }},
+		{"microvm-launch-template", func() error { return p.destroyLaunchTemplate(ctx, name, env, "microvm") }},
 		{"control-asg", func() error { return p.destroyControlPlaneASG(ctx, name, env) }},
 		{"control-launch-template", func() error { return p.destroyControlPlaneLT(ctx, name, env) }},
 		{"control-plane", func() error { return p.destroyControlPlane(ctx, name, env) }},
@@ -50,8 +52,8 @@ func (p *Provider) Destroy(ctx context.Context, name, env string) error {
 	return nil
 }
 
-func (p *Provider) destroyASG(ctx context.Context, name, env string) error {
-	asgName := "bonsai-" + name + "-" + env + "-workers"
+func (p *Provider) destroyASG(ctx context.Context, name, env, poolSuffix string) error {
+	asgName := "bonsai-" + name + "-" + env + "-" + poolSuffix
 	out, err := p.asg.DescribeAutoScalingGroups(ctx, &autoscaling.DescribeAutoScalingGroupsInput{
 		AutoScalingGroupNames: []string{asgName},
 	})
@@ -123,8 +125,8 @@ func (p *Provider) destroyControlPlaneLT(ctx context.Context, name, env string) 
 	return nil
 }
 
-func (p *Provider) destroyLaunchTemplate(ctx context.Context, name, env string) error {
-	ltName := "bonsai-" + name + "-" + env + "-worker"
+func (p *Provider) destroyLaunchTemplate(ctx context.Context, name, env, ltSuffix string) error {
+	ltName := "bonsai-" + name + "-" + env + "-" + ltSuffix
 	_, err := p.ec2.DeleteLaunchTemplate(ctx, &ec2.DeleteLaunchTemplateInput{
 		LaunchTemplateName: aws.String(ltName),
 	})

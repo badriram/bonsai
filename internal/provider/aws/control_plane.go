@@ -18,6 +18,24 @@ import (
 
 const defaultControlPlaneInstanceType = "t4g.small"
 
+// instancePrivateIP returns the instance's VPC-private IPv4. Workers join the
+// control plane over this (the public EIP isn't reachable from inside the VPC
+// — the classic hairpin problem), while operators use the EIP from outside.
+func (p *Provider) instancePrivateIP(ctx context.Context, instanceID string) (string, error) {
+	out, err := p.ec2.DescribeInstances(ctx, &ec2.DescribeInstancesInput{InstanceIds: []string{instanceID}})
+	if err != nil {
+		return "", err
+	}
+	for _, r := range out.Reservations {
+		for _, inst := range r.Instances {
+			if ip := aws.ToString(inst.PrivateIpAddress); ip != "" {
+				return ip, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("instance %s has no private IP yet", instanceID)
+}
+
 // controlPlaneSpec carries everything ensureControlPlane needs to either find
 // the current instance or launch a fresh one.
 type controlPlaneSpec struct {

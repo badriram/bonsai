@@ -284,8 +284,8 @@ microvm:
   server_type: t4g.large
 `)
 	_, err := Load(cfgPath)
-	if err == nil || !strings.Contains(err.Error(), "c8i, m8i, or r8i") {
-		t.Fatalf("expected family error, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "Graviton") {
+		t.Fatalf("expected Graviton rejection, got %v", err)
 	}
 }
 
@@ -322,8 +322,27 @@ microvm:
 	}
 }
 
+func TestLoad_rejectsMicrovmOlderGenServerType(t *testing.T) {
+	// 6th-gen Intel doesn't support nested virt; must be rejected.
+	cfgPath := writeTempFile(t, "bonsai.yaml", `
+name: smoke
+env: dev
+provider: aws
+admin_cidr: 1.2.3.4/32
+microvm:
+  enabled: true
+  nodes: 1
+  server_type: c6i.large
+`)
+	_, err := Load(cfgPath)
+	if err == nil || !strings.Contains(err.Error(), "7th/8th-gen") {
+		t.Fatalf("expected older-gen rejection, got %v", err)
+	}
+}
+
 func TestLoad_acceptsMicrovmValidAws(t *testing.T) {
-	for _, sku := range []string{"c8i.large", "m8i.xlarge", "r8i.2xlarge"} {
+	// Includes the cheaper flex + 7th-gen families AWS added after launch.
+	for _, sku := range []string{"c8i.large", "m8i.xlarge", "r8i.2xlarge", "c7i-flex.large", "c8i-flex.large", "r8id.large", "x8i.large", "i7i.large"} {
 		cfgPath := writeTempFile(t, "bonsai.yaml", `
 name: smoke
 env: dev

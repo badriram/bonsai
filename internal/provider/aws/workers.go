@@ -43,7 +43,7 @@ func (p *Provider) ensureWorkers(ctx context.Context, name, env string, desired 
 	}
 	// ASG VPCZoneIdentifier accepts a comma-separated list — when HA is enabled
 	// the workers spread across all available subnets/AZs for free.
-	return p.ensureASG(ctx, name, env, ltID, ltVersion, desired, strings.Join(net.SubnetIDs, ","))
+	return p.ensureASG(ctx, name, env, "workers", "worker", ltID, ltVersion, desired, strings.Join(net.SubnetIDs, ","))
 }
 
 func (p *Provider) ensureLaunchTemplate(ctx context.Context, name, env string, net vpcInfra, instanceProfile string, opts workerOpts) (id string, version string, err error) {
@@ -121,8 +121,8 @@ func (p *Provider) ensureLaunchTemplate(ctx context.Context, name, env string, n
 	return aws.ToString(created.LaunchTemplate.LaunchTemplateId), "$Default", nil
 }
 
-func (p *Provider) ensureASG(ctx context.Context, name, env, ltID, ltVersion string, desired int32, subnetID string) error {
-	asgName := "bonsai-" + name + "-" + env + "-workers"
+func (p *Provider) ensureASG(ctx context.Context, name, env, poolSuffix, role, ltID, ltVersion string, desired int32, subnetID string) error {
+	asgName := "bonsai-" + name + "-" + env + "-" + poolSuffix
 
 	out, err := p.asg.DescribeAutoScalingGroups(ctx, &autoscaling.DescribeAutoScalingGroupsInput{
 		AutoScalingGroupNames: []string{asgName},
@@ -158,7 +158,7 @@ func (p *Provider) ensureASG(ctx context.Context, name, env, ltID, ltVersion str
 			{Key: aws.String(TagCluster), Value: aws.String(name), PropagateAtLaunch: aws.Bool(true)},
 			{Key: aws.String(TagEnv), Value: aws.String(env), PropagateAtLaunch: aws.Bool(true)},
 			{Key: aws.String(TagManaged), Value: aws.String("true"), PropagateAtLaunch: aws.Bool(true)},
-			{Key: aws.String(TagRole), Value: aws.String("worker"), PropagateAtLaunch: aws.Bool(true)},
+			{Key: aws.String(TagRole), Value: aws.String(role), PropagateAtLaunch: aws.Bool(true)},
 		},
 	})
 	if err != nil && !isAlreadyExists(err) && !isASGAlreadyExists(err) {

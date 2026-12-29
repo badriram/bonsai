@@ -31,6 +31,10 @@ type workerVars struct {
 	Name, Env, Region, ControlPlaneURL string
 }
 
+type microVMWorkerVars struct {
+	Name, Env, Region, ControlPlaneURL string
+}
+
 type builderVars struct {
 	K3sVersion string
 }
@@ -53,6 +57,10 @@ func renderWorkerTailnetUserData(v workerTailnetVars) (string, error) {
 
 func renderWorkerUserData(v workerVars) (string, error) {
 	return renderUserData("userdata/worker.sh.tmpl", v)
+}
+
+func renderMicroVMWorkerUserData(v microVMWorkerVars) (string, error) {
+	return renderUserData("userdata/microvm-worker.sh.tmpl", v)
 }
 
 func renderBuilderUserData(v builderVars) (string, error) {
